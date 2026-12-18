@@ -1,0 +1,9 @@
+{
+  "name": "ricardo-personal-app",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@netlify/blobs": "^11.1.14",
+    "@netlify/functions": "^7.1.0"
+  }
+}
