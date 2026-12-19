@@ -46,6 +46,7 @@ function toast(msg, error = false) {
 }
 
 const ICON = {
+  pulse: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>',
   dumbbell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6.5 6.5v11M17.5 6.5v11M3.5 9v6M20.5 9v6M6.5 12h11"/></svg>',
   run: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="14" cy="4.5" r="2"/><path d="M9 21l3-6 3 2v5M6 12l3-4 4 1 2 4 3 1M10 15l-4 1"/></svg>',
   chart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/></svg>',
@@ -74,7 +75,7 @@ const session = {
   get token() { return LS.get("rs_token"); },
   get role() { return LS.get("rs_role"); },
   set(token, role) { LS.set("rs_token", token); LS.set("rs_role", role); },
-  clear() { ["rs_token", "rs_role", "rs_data", "rs_logs", "rs_runs", "rs_faq", "rs_questions"].forEach(LS.del); },
+  clear() { ["rs_token", "rs_role", "rs_data", "rs_logs", "rs_runs", "rs_faq", "rs_questions", "rs_assess", "rs_reacts"].forEach(LS.del); },
 };
 
 class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
@@ -163,6 +164,8 @@ const state = {
   questions: LS.get("rs_questions", []),
   trainer: { students: null, cache: {} },
   exvideos: LS.get("rs_exvideos", null),
+  assess: LS.get("rs_assess", []),
+  reacts: LS.get("rs_reacts", []),
 };
 
 function route() { return (location.hash.replace(/^#\/?/, "") || "").split("/").filter(Boolean); }
@@ -322,6 +325,7 @@ const STUDENT_TABS = [
   { id: "corrida", label: "Corrida", icon: ICON.run },
   { id: "exercicios", label: "Exercícios", icon: ICON.book },
   { id: "progresso", label: "Progresso", icon: ICON.chart },
+  { id: "avaliacao", label: "Avaliação", icon: ICON.pulse },
   { id: "duvidas", label: "Dúvidas", icon: ICON.help },
 ];
 
@@ -349,6 +353,7 @@ function renderStudent() {
   if (tab === "corrida") return renderRunHome();
   if (tab === "exercicios") return renderLibraryPage();
   if (tab === "progresso") return renderStudentProgress();
+  if (tab === "avaliacao") return renderStudentAssessment();
   if (tab === "duvidas") return renderStudentQuestions();
   return renderWorkoutList();
 }
@@ -1256,7 +1261,7 @@ async function loadStudentBundle(sid, force = false) {
 }
 
 async function renderTrainerStudent(sid, tab) {
-  const tabs = [["treinos", "Treinos"], ["corrida", "Corrida"], ["historico", "Histórico"], ["progresso", "Progresso"], ["dados", "Dados"]];
+  const tabs = [["treinos", "Treinos"], ["corrida", "Corrida"], ["historico", "Histórico"], ["progresso", "Progresso"], ["avaliacao", "Avaliação"], ["dados", "Dados"]];
   const b = state.trainer.cache[sid];
   const header = (title, sub) => shell({ title, subtitle: sub, back: true, body: `<div class="side-nav">${tabs.map(([id, l]) => `<button class="chip ${tab === id ? "active" : ""}" data-st="${id}">${l}</button>`).join("")}</div><div id="tabc"></div>`, tabs: TRAINER_TABS, active: "alunos", wide: true });
   app().innerHTML = header(b?.student?.name || "Aluno", b ? `Código ${b.student.code}` : "Carregando…");
@@ -1271,6 +1276,7 @@ async function renderTrainerStudent(sid, tab) {
   if (tab === "corrida") return trainerRunTab(box, sid, bundle);
   if (tab === "historico") return trainerHistoryTab(box, sid, bundle);
   if (tab === "progresso") { const { exList, html } = progressHTML(bundle.logs, bundle.runs); box.innerHTML = html; bindProgress(exList); return; }
+  if (tab === "avaliacao") return trainerAssessTab(box, sid, bundle);
   if (tab === "dados") return trainerDataTab(box, sid, bundle);
 }
 
@@ -1668,3 +1674,367 @@ async function libraryPicker(parentModal, onPick) {
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 if (session.role === "student" && runTracker.restore()) toast("Corrida em andamento recuperada.");
 boot();
+
+/* =========================================================
+   AVALIAÇÃO FÍSICA + TREINO DE REAÇÃO (estilo SwitchedOn)
+   ========================================================= */
+// dir: 1 = maior é melhor, -1 = menor é melhor, 0 = neutro
+const AV_GROUPS = [
+  { title: "Composição corporal", fields: [
+    ["weight", "Peso", "kg", 0], ["height", "Altura", "cm", 0], ["bodyFat", "Gordura corporal", "%", -1],
+    ["muscleMass", "Massa muscular", "kg", 1], ["visceralFat", "Gordura visceral", "nível", -1], ["restingHR", "FC de repouso", "bpm", -1],
+  ] },
+  { title: "Perímetros", fields: [
+    ["chest", "Tórax", "cm", 0], ["waist", "Cintura", "cm", -1], ["abdomen", "Abdômen", "cm", -1], ["hip", "Quadril", "cm", 0],
+    ["armR", "Braço direito", "cm", 1], ["armL", "Braço esquerdo", "cm", 1], ["thighR", "Coxa direita", "cm", 0], ["thighL", "Coxa esquerda", "cm", 0], ["calf", "Panturrilha", "cm", 0],
+  ] },
+  { title: "Testes físicos", fields: [
+    ["pushups", "Flexões (máx.)", "rep", 1], ["situps", "Abdominais em 1 min", "rep", 1], ["squats", "Agachamentos em 1 min", "rep", 1],
+    ["plank", "Prancha", "s", 1], ["flex", "Sentar e alcançar", "cm", 1], ["cooper", "Teste de Cooper (12 min)", "m", 1], ["reactionMs", "Tempo de reação", "ms", -1],
+  ] },
+];
+const AV_FIELDS = AV_GROUPS.flatMap((g) => g.fields);
+const AV_DERIVED = [["imc", "IMC", "", -1], ["rcq", "Cintura/quadril", "", -1]];
+const avDef = (k) => [...AV_FIELDS, ...AV_DERIVED].find((f) => f[0] === k);
+function avMeasures(a) {
+  const m = { ...(a.measures || {}) };
+  if (m.weight && m.height) m.imc = Math.round((m.weight / Math.pow(m.height / 100, 2)) * 10) / 10;
+  if (m.waist && m.hip) m.rcq = Math.round((m.waist / m.hip) * 100) / 100;
+  return m;
+}
+function imcLabel(v) { return v < 18.5 ? "abaixo do peso" : v < 25 ? "peso normal" : v < 30 ? "sobrepeso" : "obesidade"; }
+function deltaHTML(k, from, to) {
+  if (from == null || to == null || from === to) return `<span class="muted small">=</span>`;
+  const d = to - from, dir = avDef(k)?.[3] ?? 0;
+  const good = dir === 0 ? null : (d > 0) === (dir > 0);
+  const col = good == null ? "var(--muted)" : good ? "#7fd14a" : "#ff6b5b";
+  return `<span class="small" style="color:${col};font-weight:700">${d > 0 ? "▲ +" : "▼ "}${fmtNum(d, 1)}</span>`;
+}
+
+function avChart(points, unit) {
+  if (points.length < 2) return `<p class="muted small" style="margin:6px 0">Com 2 ou mais avaliações aparece o gráfico de evolução.${points[0] ? ` Valor atual: <b>${fmtNum(points[0].v, 1)} ${unit}</b>.` : ""}</p>`;
+  const W = 320, H = 170, px = 34, py = 20;
+  const vs = points.map((p) => p.v), min = Math.min(...vs), max = Math.max(...vs), span = max - min || 1;
+  const X = (i) => px + (i * (W - px - 14)) / (points.length - 1);
+  const Y = (v) => H - py - ((v - min) / span) * (H - py * 2 - 14);
+  const d = points.map((p, i) => `${i ? "L" : "M"}${X(i).toFixed(1)},${Y(p.v).toFixed(1)}`).join(" ");
+  const area = `${d} L${X(points.length - 1).toFixed(1)},${H - py} L${X(0).toFixed(1)},${H - py} Z`;
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Evolução">
+    <defs><linearGradient id="avg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#6fae3f" stop-opacity=".35"/><stop offset="1" stop-color="#6fae3f" stop-opacity="0"/></linearGradient></defs>
+    <path d="${area}" fill="url(#avg)"/>
+    <path d="${d}" fill="none" stroke="#6fae3f" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+    ${points.map((p, i) => `<circle cx="${X(i)}" cy="${Y(p.v)}" r="4.5" fill="#94cc63"/><text x="${X(i)}" y="${Y(p.v) - 9}" text-anchor="middle" style="fill:#e5e7eb;font-weight:700">${fmtNum(p.v, 1)}</text>`).join("")}
+    <text x="${X(0)}" y="${H - 3}" text-anchor="start">${fmtDate(points[0].date)}</text><text x="${X(points.length - 1)}" y="${H - 3}" text-anchor="end">${fmtDate(points[points.length - 1].date)}</text>
+  </svg>`;
+}
+
+function evolutionHTML(assess, reacts, { trainer = false } = {}) {
+  const list = [...assess].sort((a, b) => a.date - b.date);
+  const first = list[0], last = list[list.length - 1], prev = list[list.length - 2];
+  const fm = first ? avMeasures(first) : {}, lm = last ? avMeasures(last) : {}, pm = prev ? avMeasures(prev) : {};
+  const keys = [...AV_FIELDS, ...AV_DERIVED].map((f) => f[0]).filter((k) => list.some((a) => avMeasures(a)[k] != null));
+  const highlight = ["weight", "bodyFat", "muscleMass", "waist", "imc", "pushups"].filter((k) => lm[k] != null).slice(0, 4);
+  const rx = [...reacts].sort((a, b) => a.date - b.date);
+  const tests = rx.filter((r) => r.mode === "teste" && r.avgMs);
+  const bestReact = tests.length ? Math.min(...tests.map((r) => r.bestMs || r.avgMs)) : null;
+  let html = "";
+  if (!list.length) {
+    html += `<div class="card center"><p style="font-size:2rem;margin:0">📋</p><h3 style="margin:6px 0">Nenhuma avaliação ainda</h3><p class="muted small">${trainer ? "Toque em “Nova avaliação” para registrar a primeira." : "Quando seu personal fizer sua avaliação física, sua evolução aparece aqui."}</p></div>`;
+  } else {
+    html += `<div class="card accent"><div class="row between"><div><p class="muted small" style="margin:0">Última avaliação</p><h3 style="margin:2px 0">${fmtDateLong(last.date)}</h3></div><span class="badge">${list.length} ${list.length > 1 ? "avaliações" : "avaliação"}</span></div>
+      ${highlight.length ? `<div class="av-hl">${highlight.map((k) => { const d = avDef(k); return `<div class="av-box"><span class="muted small">${d[1]}</span><b>${fmtNum(lm[k], 1)}<small> ${d[2]}</small></b>${list.length > 1 ? deltaHTML(k, fm[k], lm[k]) + `<span class="muted" style="font-size:.66rem">desde o início</span>` : ""}</div>`; }).join("")}</div>` : ""}
+      ${lm.imc ? `<p class="small" style="margin:10px 0 0">IMC <b>${fmtNum(lm.imc, 1)}</b> · <span class="muted">${imcLabel(lm.imc)}</span></p>` : ""}
+      ${last.goals ? `<p class="small" style="margin:8px 0 0">🎯 <b>Meta:</b> ${esc(last.goals)}</p>` : ""}
+      ${last.notes ? `<p class="small muted" style="margin:6px 0 0">📝 ${esc(last.notes)}</p>` : ""}</div>`;
+    html += `<div class="section-title"><h2>Gráfico de evolução</h2></div>
+      <div class="card tight"><select class="input" id="avsel">${keys.map((k) => { const d = avDef(k); return `<option value="${k}">${d[1]}${d[2] ? ` (${d[2]})` : ""}</option>`; }).join("")}</select><div id="avchart" style="margin-top:10px"></div></div>`;
+    html += `<div class="section-title"><h2>Comparativo</h2></div>
+      <div class="card tight"><table class="av-table"><thead><tr><th></th><th>Início<br><span class="muted">${fmtDate(first.date)}</span></th>${prev && prev !== first ? `<th>Anterior<br><span class="muted">${fmtDate(prev.date)}</span></th>` : ""}<th>Atual<br><span class="muted">${fmtDate(last.date)}</span></th><th>Evolução</th></tr></thead><tbody>
+      ${keys.map((k) => { const d = avDef(k); return `<tr><td>${d[1]}${d[2] ? ` <span class="muted">${d[2]}</span>` : ""}</td><td>${fm[k] != null ? fmtNum(fm[k], 1) : "—"}</td>${prev && prev !== first ? `<td>${pm[k] != null ? fmtNum(pm[k], 1) : "—"}</td>` : ""}<td><b>${lm[k] != null ? fmtNum(lm[k], 1) : "—"}</b></td><td>${list.length > 1 ? deltaHTML(k, fm[k], lm[k]) : "—"}</td></tr>`; }).join("")}
+      </tbody></table></div>`;
+  }
+  html += `<div class="section-title"><h2>⚡ Treino de reação</h2></div>
+    <div class="card"><p class="muted small" style="margin:0 0 10px">Estímulos visuais na tela para treinar velocidade de reação, agilidade e foco. Use sozinho ou com cones.</p>
+      <button class="btn primary block" id="reactgo">${ICON.play} Abrir treino de reação</button>
+      ${rx.length ? `<div class="stats" style="margin-top:12px"><div class="stat"><b>${bestReact ? bestReact + " ms" : "—"}</b><span>melhor reação</span></div><div class="stat"><b>${tests.length ? tests[tests.length - 1].avgMs + " ms" : "—"}</b><span>último teste</span></div><div class="stat"><b>${rx.length}</b><span>sessões</span></div></div>
+        ${tests.length >= 2 ? `<p class="muted small" style="margin:12px 0 4px">Tempo médio de reação (quanto menor, melhor)</p>${avChart(tests.slice(-12).map((r) => ({ date: r.date, v: r.avgMs })), "ms")}` : ""}
+        <div class="list" style="margin-top:10px">${rx.slice(-6).reverse().map((r) => `<div class="pr-row"><div class="grow"><b>${esc(REACT_NAMES[r.mode] || "Treino")}</b><div class="muted small">${fmtDateLong(r.date)}${r.byTrainer ? " · com o personal" : ""}</div></div><b style="color:var(--orange)">${r.mode === "drill" ? `${r.stimuli || 0} estímulos` : r.mode === "alvos" ? `${r.hits || 0} acertos · ${r.avgMs || "—"} ms` : `${r.avgMs || "—"} ms`}</b></div>`).join("")}</div>` : ""}
+    </div>`;
+  if (list.length) {
+    html += `<div class="section-title"><h2>Histórico de avaliações</h2></div><div class="list">${[...list].reverse().map((a) => {
+      const m = avMeasures(a);
+      const n = Object.keys(m).filter((k) => avDef(k)).length;
+      return `<div class="card tight click" data-av="${esc(a._key || a.id)}"><div class="row between"><div><b>${fmtDateLong(a.date)}</b><div class="muted small">${n} medidas${m.weight ? ` · ${fmtNum(m.weight, 1)} kg` : ""}${m.bodyFat ? ` · ${fmtNum(m.bodyFat, 1)}% gordura` : ""}</div></div><span class="muted">›</span></div></div>`;
+    }).join("")}</div>`;
+  }
+  return html;
+}
+
+function bindEvolution(root, assess, { onReactSaved, trainer, onEdit } = {}) {
+  const sel = $("#avsel", root);
+  if (sel) {
+    const draw = () => {
+      const k = sel.value, d = avDef(k);
+      const pts = [...assess].sort((a, b) => a.date - b.date).map((a) => ({ date: a.date, v: avMeasures(a)[k] })).filter((p) => p.v != null);
+      $("#avchart", root).innerHTML = avChart(pts, d[2]);
+    };
+    sel.onchange = draw; draw();
+  }
+  $("#reactgo", root).onclick = () => openReaction({ onSaved: onReactSaved, trainer });
+  $$("[data-av]", root).forEach((el) => (el.onclick = () => {
+    const a = assess.find((x) => (x._key || x.id) === el.dataset.av);
+    if (a) assessmentDetail(a, { trainer, onEdit });
+  }));
+}
+
+function assessmentDetail(a, { trainer, onEdit } = {}) {
+  const m = avMeasures(a);
+  openModal(`<div class="row between"><h2 style="margin:0">Avaliação</h2><button class="icon-btn" data-x>✕</button></div><p class="muted">${fmtDateLong(a.date)} · ${new Date(a.date).getFullYear()}</p>
+    ${AV_GROUPS.map((g) => { const fs = g.fields.filter((f) => m[f[0]] != null); return fs.length ? `<h3 style="margin:14px 0 6px">${g.title}</h3>${fs.map((f) => `<div class="pr-row"><span class="grow">${f[1]}</span><b>${fmtNum(m[f[0]], 1)} ${f[2]}</b></div>`).join("")}` : ""; }).join("")}
+    ${m.imc ? `<div class="pr-row"><span class="grow">IMC</span><b>${fmtNum(m.imc, 1)} · ${imcLabel(m.imc)}</b></div>` : ""}
+    ${m.rcq ? `<div class="pr-row"><span class="grow">Relação cintura/quadril</span><b>${fmtNum(m.rcq, 2)}</b></div>` : ""}
+    ${a.goals ? `<p style="margin-top:12px">🎯 <b>Meta:</b> ${esc(a.goals)}</p>` : ""}${a.notes ? `<p class="muted">📝 ${esc(a.notes)}</p>` : ""}
+    ${trainer ? `<div class="grid2" style="margin-top:16px"><button class="btn" data-ed>${ICON.edit} Editar</button><button class="btn danger" data-del>${ICON.trash} Excluir</button></div>` : ""}`, {
+    onMount(md) {
+      $("[data-x]", md).onclick = closeModal;
+      if (trainer) {
+        $("[data-ed]", md).onclick = () => { closeModal(); onEdit && onEdit(a); };
+        $("[data-del]", md).onclick = () => { closeModal(); onEdit && onEdit(a, true); };
+      }
+    },
+  });
+}
+
+function assessmentForm(a, { lastReact, onSave }) {
+  const m = a?.measures || {};
+  const d = new Date(a?.date || Date.now());
+  const dstr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  openModal(`<div class="row between"><h2 style="margin:0">${a ? "Editar avaliação" : "Nova avaliação"}</h2><button class="icon-btn" data-x>✕</button></div>
+    <form class="stack" id="avf" style="margin-top:12px">
+      <label class="field"><span>Data</span><input class="input" type="date" name="date" value="${dstr}"></label>
+      ${AV_GROUPS.map((g) => `<h3 style="margin:10px 0 0">${g.title}</h3><div class="grid2">${g.fields.map((f) => `<label class="field"><span>${f[1]} <span class="muted">(${f[2]})</span></span><input class="input" name="m_${f[0]}" inputmode="decimal" value="${m[f[0]] ?? (f[0] === "reactionMs" && !a && lastReact ? lastReact : "")}" placeholder="—"></label>`).join("")}</div>`).join("")}
+      <label class="field"><span>Meta / objetivo</span><input class="input" name="goals" maxlength="600" value="${esc(a?.goals || "")}" placeholder="Ex.: reduzir 3% de gordura em 90 dias"></label>
+      <label class="field"><span>Observações</span><textarea class="input" name="notes" rows="3" maxlength="2000">${esc(a?.notes || "")}</textarea></label>
+      <p class="muted small" style="margin:0">Preencha só o que você mediu. IMC e cintura/quadril são calculados sozinhos.</p>
+      <button class="btn primary block">Salvar avaliação</button>
+    </form>`, {
+    dismissable: false,
+    onMount(md) {
+      $("[data-x]", md).onclick = closeModal;
+      $("#avf", md).onsubmit = async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const measures = {};
+        AV_FIELDS.forEach((f) => { const v = parseNum(fd.get("m_" + f[0])); if (v != null) measures[f[0]] = v; });
+        if (!Object.keys(measures).length) return toast("Preencha pelo menos uma medida.", true);
+        const [y, mo, da] = String(fd.get("date") || "").split("-").map(Number);
+        const date = y ? new Date(y, mo - 1, da, 12).getTime() : Date.now();
+        const btn = $("button.primary", md); btn.disabled = true;
+        try { await onSave({ date, measures, goals: fd.get("goals"), notes: fd.get("notes") }); closeModal(); toast("Avaliação salva ✔"); }
+        catch (err) { btn.disabled = false; toast(err.message, true); }
+      };
+    },
+  });
+}
+
+/* ----- aluno: aba Avaliação ----- */
+async function renderStudentAssessment() {
+  const draw = () => {
+    const body = `<div id="evo">${evolutionHTML(state.assess || [], state.reacts || [])}</div>`;
+    app().innerHTML = shell({ title: "Minha avaliação", subtitle: "Medidas, testes e evolução", body, tabs: STUDENT_TABS, active: "avaliacao" });
+    bindShell();
+    bindEvolution($("#evo"), state.assess || [], { onReactSaved: (r) => { state.reacts = [...(state.reacts || []), r]; LS.set("rs_reacts", state.reacts); if (route()[0] === "avaliacao") draw(); } });
+  };
+  draw();
+  try {
+    const [a, r] = await Promise.all([api("my/assessments"), api("my/reaction")]);
+    state.assess = a; state.reacts = r; LS.set("rs_assess", a); LS.set("rs_reacts", r);
+    if (route()[0] === "avaliacao" && !document.querySelector(".react-overlay")) draw();
+  } catch {}
+}
+
+/* ----- personal: aba Avaliação do aluno ----- */
+async function trainerAssessTab(box, sid, bundle) {
+  box.innerHTML = `<p class="muted">Carregando avaliações…</p>`;
+  const q = { studentId: sid };
+  try {
+    if (!bundle.assess || !bundle.reacts) {
+      const [a, r] = await Promise.all([api("my/assessments", { query: q }), api("my/reaction", { query: q })]);
+      bundle.assess = a; bundle.reacts = r;
+    }
+  } catch (e) { box.innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
+  const redraw = () => trainerAssessTab(box, sid, bundle);
+  const lastTest = [...bundle.reacts].filter((r) => r.mode === "teste" && r.avgMs).sort((a, b) => b.date - a.date)[0];
+  const edit = async (a, del) => {
+    if (del) {
+      if (!(await confirmDialog("Excluir avaliação?", "Essa avaliação será apagada para sempre.", "Excluir", true))) return;
+      try { await api(`my/assessments/${encodeURIComponent((a._key || "").split("/").pop() || a.id)}`, { method: "DELETE", query: q }); bundle.assess = null; redraw(); toast("Avaliação excluída."); } catch (e) { toast(e.message, true); }
+      return;
+    }
+    assessmentForm(a, { lastReact: lastTest?.avgMs, onSave: async (body) => {
+      const key = a ? ((a._key || "").split("/").pop() || a.id) : "";
+      await api(`my/assessments${key ? "/" + encodeURIComponent(key) : ""}`, { method: key ? "PUT" : "POST", body, query: q });
+      bundle.assess = null; redraw();
+    } });
+  };
+  box.innerHTML = `<button class="btn primary block" id="newav">${ICON.plus} Nova avaliação</button><div id="evo" style="margin-top:12px">${evolutionHTML(bundle.assess, bundle.reacts, { trainer: true })}</div>`;
+  $("#newav").onclick = () => edit(null);
+  bindEvolution($("#evo"), bundle.assess, { trainer: sid, onEdit: edit, onReactSaved: (r) => { bundle.reacts.push(r); redraw(); } });
+}
+
+/* ----- Treino de reação ----- */
+const REACT_NAMES = { teste: "Teste de reação", alvos: "Alvos (toque rápido)", drill: "Estímulos para drills" };
+const REACT_COLORS = [["Verde", "#3ccf4e"], ["Vermelho", "#ff3b30"], ["Azul", "#2f7bff"], ["Amarelo", "#ffd60a"]];
+function beep(freq = 1000, dur = 0.12) {
+  try { unlockAudio(); const t = audioCtx.currentTime, o = audioCtx.createOscillator(), g = audioCtx.createGain(); o.type = "sine"; o.frequency.value = freq; g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.3, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + dur); o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + dur + 0.02); } catch {}
+}
+const rnd = (a, b) => a + Math.random() * (b - a);
+
+function openReaction({ onSaved, trainer } = {}) {
+  const ov = document.createElement("div");
+  ov.className = "react-overlay";
+  document.body.appendChild(ov);
+  let timers = [], wakeLock = null;
+  const clearT = () => { timers.forEach(clearTimeout); timers = []; };
+  const later = (fn, ms) => timers.push(setTimeout(fn, ms));
+  const close = () => { clearT(); try { wakeLock && wakeLock.release(); } catch {} ov.remove(); };
+  const keepAwake = async () => { try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {} };
+  const save = async (body) => {
+    const r = { date: Date.now(), ...body };
+    try {
+      const saved = await api("my/reaction", { method: "POST", body: r, query: trainer ? { studentId: trainer } : undefined });
+      onSaved && onSaved(saved); toast("Resultado salvo ✔");
+    } catch (e) {
+      if (e.status === 0 && !trainer) { outbox.add({ path: "my/reaction", body: r }); onSaved && onSaved({ ...r, _pending: true }); toast("Sem internet: resultado salvo no celular."); }
+      else toast(e.message, true);
+    }
+  };
+
+  const menu = () => {
+    clearT();
+    ov.innerHTML = `<div class="react-menu"><div class="row between"><h2 style="margin:0">⚡ Treino de reação</h2><button class="icon-btn" data-close>✕</button></div>
+      <p class="muted small">Escolha um modo. Deixe o celular apoiado ou na mão do aluno.</p>
+      <button class="card click react-opt" data-m="teste"><b>⏱️ Teste de reação</b><span class="muted small">10 tentativas: espere a tela ficar verde e toque o mais rápido possível. Mede o tempo em milissegundos — ótimo para a avaliação.</span></button>
+      <button class="card click react-opt" data-m="alvos"><b>🎯 Alvos</b><span class="muted small">As luzes acendem em lugares aleatórios. Toque só na que acender, o mais rápido que puder, durante 30 segundos.</span></button>
+      <button class="card click react-opt" data-m="drill"><b>🔀 Estímulos para drills</b><span class="muted small">Cores, setas ou números aparecem em tela cheia com bipe. Combine cada estímulo com um cone ou movimento (ex.: verde = direita).</span></button>
+    </div>`;
+    $("[data-close]", ov).onclick = close;
+    $$("[data-m]", ov).forEach((b) => (b.onclick = () => ({ teste: modeTest, alvos: modeTargets, drill: drillSetup })[b.dataset.m]()));
+  };
+
+  const finish = (title, lines, body) => {
+    clearT();
+    ov.innerHTML = `<div class="react-menu center"><p style="font-size:2.6rem;margin:0">🏁</p><h2>${title}</h2>${lines}
+      <div class="grid2" style="margin-top:18px"><button class="btn" data-menu>Outro modo</button><button class="btn primary" data-again>Repetir</button></div>
+      <button class="btn block" data-close style="margin-top:10px">Fechar</button></div>`;
+    $("[data-menu]", ov).onclick = menu;
+    $("[data-close]", ov).onclick = close;
+    $("[data-again]", ov).onclick = body.again;
+    save(body.result);
+  };
+
+  // 1) teste simples
+  function modeTest() {
+    keepAwake();
+    const N = 10, times = []; let falseStarts = 0, state2 = "idle", t0 = 0;
+    ov.innerHTML = `<div class="react-pad" id="pad"><div class="react-msg"></div><button class="react-quit" data-menu>✕</button></div>`;
+    const pad = $("#pad", ov), msg = $(".react-msg", ov);
+    $("[data-menu]", ov).onclick = (e) => { e.stopPropagation(); menu(); };
+    const next = () => {
+      if (times.length >= N) {
+        const avg = Math.round(times.reduce((a, b) => a + b, 0) / times.length), best = Math.round(Math.min(...times));
+        return finish("Teste concluído", `<div class="stats"><div class="stat"><b>${avg} ms</b><span>média</span></div><div class="stat"><b>${best} ms</b><span>melhor</span></div><div class="stat"><b>${falseStarts}</b><span>queimadas</span></div></div><p class="muted small">${avg < 250 ? "Excelente reação! 🔥" : avg < 320 ? "Boa reação 👍" : "Dá para melhorar com treino 💪"}</p>`, { again: modeTest, result: { mode: "teste", avgMs: avg, bestMs: best, hits: N, falseStarts } });
+      }
+      state2 = "wait"; pad.style.background = "#7a1d1d"; msg.innerHTML = `<b>Espere o verde…</b><span>${times.length + 1} de ${N}</span>`;
+      later(() => { state2 = "go"; pad.style.background = "#1f9d3a"; msg.innerHTML = `<b>TOQUE!</b>`; t0 = performance.now(); beep(1200, 0.08); }, rnd(1300, 3800));
+    };
+    pad.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("[data-menu]")) return;
+      if (state2 === "go") { const dt = performance.now() - t0; times.push(dt); state2 = "show"; pad.style.background = "#1b2130"; msg.innerHTML = `<b>${Math.round(dt)} ms</b><span>toque para continuar</span>`; if (navigator.vibrate) navigator.vibrate(30); }
+      else if (state2 === "wait") { clearT(); falseStarts++; state2 = "show"; pad.style.background = "#4a3a10"; msg.innerHTML = `<b>Cedo demais!</b><span>toque para tentar de novo</span>`; if (navigator.vibrate) navigator.vibrate([80, 60, 80]); }
+      else if (state2 === "show" || state2 === "idle") next();
+    });
+    msg.innerHTML = `<b>Teste de reação</b><span>Toque na tela para começar</span>`; pad.style.background = "#1b2130";
+  }
+
+  // 2) alvos estilo SwitchedOn
+  function modeTargets() {
+    keepAwake();
+    const DUR = 30, cells = 9; let hits = 0, misses = 0, times = [], lit = -1, t0 = 0, end = 0, running = false;
+    ov.innerHTML = `<div class="react-targets"><div class="row between react-hud"><b id="tm">${DUR}s</b><b id="sc">0 acertos</b><button class="react-quit static" data-menu>✕</button></div>
+      <div class="pods">${Array.from({ length: cells }, (_, i) => `<button class="pod" data-i="${i}"></button>`).join("")}</div>
+      <div class="react-cta" id="cta"><b>🎯 Alvos</b><span>Toque na luz que acender. Toque aqui para começar.</span></div></div>`;
+    $("[data-menu]", ov).onclick = menu;
+    const pods = $$(".pod", ov);
+    const light = () => {
+      pods.forEach((p) => (p.style.background = ""));
+      let i; do { i = Math.floor(Math.random() * cells); } while (i === lit);
+      lit = -1;
+      later(() => { lit = i; const c = REACT_COLORS[Math.floor(Math.random() * 4)][1]; pods[i].style.background = c; pods[i].style.boxShadow = `0 0 28px ${c}`; t0 = performance.now(); beep(900, 0.05); }, rnd(250, 900));
+    };
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((end - performance.now()) / 1000));
+      $("#tm", ov).textContent = left + "s";
+      if (left <= 0) {
+        running = false;
+        const avg = times.length ? Math.round(times.reduce((a, b) => a + b, 0) / times.length) : null;
+        return finish("Fim dos alvos", `<div class="stats"><div class="stat"><b>${hits}</b><span>acertos</span></div><div class="stat"><b>${avg ?? "—"} ms</b><span>reação média</span></div><div class="stat"><b>${misses}</b><span>erros</span></div></div>`, { again: modeTargets, result: { mode: "alvos", hits, misses, avgMs: avg, bestMs: times.length ? Math.round(Math.min(...times)) : null, durationSec: DUR } });
+      }
+      later(tick, 200);
+    };
+    $("#cta", ov).onclick = () => { $("#cta", ov).remove(); running = true; end = performance.now() + DUR * 1000; tick(); light(); };
+    pods.forEach((p, i) => p.addEventListener("pointerdown", () => {
+      if (!running) return;
+      if (i === lit) { times.push(performance.now() - t0); hits++; p.style.boxShadow = ""; if (navigator.vibrate) navigator.vibrate(20); $("#sc", ov).textContent = `${hits} acertos`; light(); }
+      else { misses++; p.classList.add("miss"); setTimeout(() => p.classList.remove("miss"), 200); }
+    }));
+  }
+
+  // 3) estímulos para drills com cones
+  function drillSetup() {
+    const cfg = LS.get("rs_drill", { type: "cores", min: 1.5, max: 3, dur: 60, n: 4 });
+    ov.innerHTML = `<div class="react-menu"><div class="row between"><h2 style="margin:0">🔀 Estímulos</h2><button class="icon-btn" data-menu>←</button></div>
+      <form class="stack" id="df" style="margin-top:12px">
+        <label class="field"><span>Tipo de estímulo</span><select class="input" name="type">${[["cores", "Cores"], ["setas", "Setas (direções)"], ["numeros", "Números"], ["misto", "Misto"]].map(([v, l]) => `<option value="${v}" ${cfg.type === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <label class="field"><span>Quantas opções (cores/números/cones)</span><select class="input" name="n">${[2, 3, 4].map((v) => `<option ${cfg.n == v ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+        <div class="grid2"><label class="field"><span>Intervalo mín. (s)</span><input class="input" name="min" inputmode="decimal" value="${cfg.min}"></label><label class="field"><span>Intervalo máx. (s)</span><input class="input" name="max" inputmode="decimal" value="${cfg.max}"></label></div>
+        <label class="field"><span>Duração</span><select class="input" name="dur">${[[30, "30 s"], [45, "45 s"], [60, "1 min"], [90, "1 min 30"], [120, "2 min"], [180, "3 min"]].map(([v, l]) => `<option value="${v}" ${cfg.dur == v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <p class="muted small" style="margin:0">Dica: espalhe cones com as mesmas cores (ou números) e combine uma regra, como “seta = lado do movimento”.</p>
+        <button class="btn primary block">${ICON.play} Começar</button></form></div>`;
+    $("[data-menu]", ov).onclick = menu;
+    $("#df", ov).onsubmit = (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const c = { type: fd.get("type"), n: +fd.get("n"), min: Math.max(0.5, parseNum(fd.get("min")) || 1.5), max: Math.max(0.6, parseNum(fd.get("max")) || 3), dur: +fd.get("dur") };
+      if (c.max < c.min) c.max = c.min;
+      LS.set("rs_drill", c); runDrill(c);
+    };
+  }
+  function runDrill(c) {
+    keepAwake();
+    const ARROWS = ["←", "→", "↑", "↓"];
+    let count = 0, end = 0, stopped = false;
+    ov.innerHTML = `<div class="react-pad" id="pad"><div class="react-msg"></div><div class="react-hud bottom"><b id="tm"></b><b id="ct">0</b></div><button class="react-quit" data-stop>✕</button></div>`;
+    const pad = $("#pad", ov), msg = $(".react-msg", ov);
+    const done = () => { stopped = true; finish("Drill concluído", `<div class="stats"><div class="stat"><b>${count}</b><span>estímulos</span></div><div class="stat"><b>${Math.round((c.dur - Math.max(0, (end - performance.now()) / 1000)))} s</b><span>duração</span></div></div>`, { again: () => runDrill(c), result: { mode: "drill", drill: c.type, stimuli: count, durationSec: c.dur } }); };
+    $("[data-stop]", ov).onclick = done;
+    const show = () => {
+      if (stopped) return;
+      if (performance.now() >= end) return done();
+      const type = c.type === "misto" ? ["cores", "setas", "numeros"][Math.floor(Math.random() * 3)] : c.type;
+      const k = Math.floor(Math.random() * c.n);
+      if (type === "cores") { pad.style.background = REACT_COLORS[k][1]; msg.innerHTML = `<b class="huge">${REACT_COLORS[k][0]}</b>`; }
+      else if (type === "setas") { pad.style.background = "#11151c"; msg.innerHTML = `<b class="huge arrow">${ARROWS[k]}</b>`; }
+      else { pad.style.background = "#11151c"; msg.innerHTML = `<b class="huge">${k + 1}</b>`; }
+      count++; $("#ct", ov).textContent = count; beep(700 + k * 180, 0.12); if (navigator.vibrate) navigator.vibrate(40);
+      later(() => { pad.style.background = "#0b0d11"; msg.innerHTML = ""; }, Math.min(900, c.min * 700));
+      later(show, rnd(c.min, c.max) * 1000);
+    };
+    const tick = () => { if (stopped) return; $("#tm", ov).textContent = Math.max(0, Math.ceil((end - performance.now()) / 1000)) + "s"; later(tick, 250); };
+    let n = 3; pad.style.background = "#0b0d11";
+    const countdown = () => { if (stopped) return; if (n === 0) { end = performance.now() + c.dur * 1000; tick(); show(); return; } msg.innerHTML = `<b class="huge">${n}</b><span>prepare-se</span>`; beep(500, 0.1); n--; later(countdown, 1000); };
+    countdown();
+  }
+
+  menu();
+}

@@ -350,6 +350,44 @@ export default async (req: Request, context: Context) => {
         }
       }
 
+      if (what === "assessments") {
+        const key = parts[2];
+        if (method === "GET") return json(await listJSON(`assess/${sid}/`, 200, true));
+        if (!isTrainer) return err("Só o personal pode registrar avaliações.", 403);
+        if (method === "DELETE" && key) { await st.delete(`assess/${sid}/${key}`); return json({ ok: true }); }
+        if (method === "POST" || (method === "PUT" && key)) {
+          const b = await readBody(req);
+          const m: Record<string, number> = {};
+          const src = b.measures && typeof b.measures === "object" ? b.measures : {};
+          for (const k of Object.keys(src).slice(0, 60)) {
+            if (!/^[a-zA-Z0-9_]{1,30}$/.test(k)) continue;
+            const v = num(src[k], -1e5, 1e5);
+            if (v != null && src[k] !== "" && src[k] !== null) m[k] = v;
+          }
+          const k2 = key || tsKey();
+          const a = { id: k2, studentId: sid, date: num(b.date, 0, 1e14) ?? Date.now(), measures: m, notes: clampStr(b.notes, 2000), goals: clampStr(b.goals, 600) };
+          await st.setJSON(`assess/${sid}/${k2}`, a);
+          return json(a, key ? 200 : 201);
+        }
+      }
+
+      if (what === "reaction") {
+        if (method === "GET") return json(await listJSON(`react/${sid}/`, 200));
+        if (method === "POST") {
+          const b = await readBody(req);
+          const key = tsKey();
+          const r = {
+            id: key, studentId: sid, date: num(b.date, 0, 1e14) ?? Date.now(),
+            mode: clampStr(b.mode, 20), drill: clampStr(b.drill, 60), byTrainer: isTrainer,
+            avgMs: num(b.avgMs, 0, 10000), bestMs: num(b.bestMs, 0, 10000),
+            hits: num(b.hits, 0, 10000), misses: num(b.misses, 0, 10000), falseStarts: num(b.falseStarts, 0, 1000),
+            durationSec: num(b.durationSec, 0, 36000), stimuli: num(b.stimuli, 0, 100000),
+          };
+          await st.setJSON(`react/${sid}/${key}`, r);
+          return json(r, 201);
+        }
+      }
+
       if (what === "questions") {
         if (method === "GET") return json(await listJSON(`questions/${sid}/`, 100, true));
         if (method === "POST" && !isTrainer) {
@@ -406,7 +444,7 @@ export default async (req: Request, context: Context) => {
         }
         if (method === "DELETE") {
           await st.delete(`codes/${s.code}`);
-          for (const prefix of [`logs/${sid}/`, `runs/${sid}/`, `runpaths/${sid}/`, `questions/${sid}/`]) {
+          for (const prefix of [`logs/${sid}/`, `runs/${sid}/`, `runpaths/${sid}/`, `questions/${sid}/`, `assess/${sid}/`, `react/${sid}/`]) {
             const { blobs } = await st.list({ prefix });
             await Promise.all(blobs.map((bl) => st.delete(bl.key)));
           }
