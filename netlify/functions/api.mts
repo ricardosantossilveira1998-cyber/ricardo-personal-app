@@ -1,6 +1,6 @@
 import type { Config, Context } from "@netlify/functions";
 import { getStore } from "@netlify/blobs";
-import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 
 // Um único "banco" em Netlify Blobs, sempre com leitura forte (o dado salvo aparece na hora).
 const store = () => getStore({ name: "personal-app", consistency: "strong" });
@@ -33,8 +33,51 @@ async function getSession(req: Request): Promise<Session | null> {
   const auth = req.headers.get("authorization") || "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
   if (!token || token.length < 20) return null;
-  const s = (await store().get(`sessions/${token}`, { type: "json" })) as Session | null;
+  const st = store();
+  const s = (await st.get(`sessions/${token}`, { type: "json" })) as Session | null;
+  if (!s) return null;
+  // código novo ou senha nova derrubam as sessões abertas antes da troca
+  const owner = (await st.get(s.role === "trainer" ? "config/trainer" : `students/${s.studentId}`, { type: "json" })) as any;
+  if (!owner || (owner.validFrom && s.created < owner.validFrom)) {
+    await st.delete(`sessions/${token}`);
+    return null;
+  }
   return s;
+}
+
+// ---------- limite de tentativas ----------
+// Cada tentativa é gravada antes de conferir a senha; assim, tentativas simultâneas também contam.
+const LIMIT_WINDOW = 15 * 60 * 1000;
+const LIMIT_MSG = "Muitas tentativas. Espere 15 minutos e tente de novo.";
+function attemptPrefix(kind: string, context: Context) {
+  const ip = context?.ip || "desconhecido";
+  const net = ip.includes(":") ? ip.split(":").slice(0, 4).join(":") : ip;
+  return `attempts/${kind}/${createHash("sha256").update(net).digest("hex").slice(0, 24)}/`;
+}
+async function allowAttempt(prefix: string, max: number) {
+  const st = store();
+  const mine = prefix + tsKey();
+  await st.set(mine, "1");
+  const { blobs } = await st.list({ prefix });
+  const since = Date.now() - LIMIT_WINDOW;
+  const isOld = (k: string) => Number(k.slice(prefix.length).split("-")[0]) < since;
+  await Promise.all(blobs.filter((b) => isOld(b.key)).map((b) => st.delete(b.key)));
+  if (blobs.filter((b) => !isOld(b.key)).length <= max) return true;
+  await st.delete(mine); // já bloqueado: não estende o bloqueio
+  return false;
+}
+async function clearAttempts(prefix: string) {
+  const { blobs } = await store().list({ prefix });
+  await Promise.all(blobs.map((b) => store().delete(b.key)));
+}
+
+// ---------- senha e recuperação ----------
+const MIN_PASSWORD = 8;
+const PASSWORD_MSG = `A senha nova precisa ter pelo menos ${MIN_PASSWORD} caracteres.`;
+const normCode = (v: unknown) => clampStr(v, 40).toUpperCase().replace(/[^A-Z0-9]/g, "");
+function newRecovery() {
+  const raw = Array.from(randomBytes(16), (b) => CODE_CHARS[b % CODE_CHARS.length]).join("");
+  return { code: raw.match(/.{4}/g)!.join("-"), stored: hashPassword(raw) };
 }
 
 async function createSession(s: Omit<Session, "created">) {
@@ -138,33 +181,56 @@ export default async (req: Request, context: Context) => {
       const b = await readBody(req);
       const name = clampStr(b.name, 80);
       const password = typeof b.password === "string" ? b.password : "";
-      if (!name || password.length < 6) return err("Informe seu nome e uma senha com pelo menos 6 caracteres.");
+      if (!name || password.length < MIN_PASSWORD) return err(`Informe seu nome e uma senha com pelo menos ${MIN_PASSWORD} caracteres.`);
+      const recovery = newRecovery();
       const { hash, salt } = hashPassword(password);
-      const { modified } = await st.setJSON("config/trainer", { name, hash, salt, created: Date.now() }, { onlyIfNew: true });
+      const { modified } = await st.setJSON("config/trainer", { name, hash, salt, recovery: recovery.stored, created: Date.now() }, { onlyIfNew: true });
       if (!modified) return err("O app já foi configurado. Entre com sua senha.", 409);
       const token = await createSession({ role: "trainer" });
-      return json({ token, role: "trainer", name });
+      return json({ token, role: "trainer", name, recoveryCode: recovery.code });
     }
 
     if (parts[0] === "login" && method === "POST") {
       const b = await readBody(req);
       const t = (await st.get("config/trainer", { type: "json" })) as any;
       if (!t) return err("App ainda não configurado.", 404);
-      await new Promise((r) => setTimeout(r, 400));
+      const tries = attemptPrefix("login", context);
+      if (!(await allowAttempt(tries, 5))) return err(LIMIT_MSG, 429);
       if (typeof b.password !== "string" || !checkPassword(b.password, t.salt, t.hash)) return err("Senha incorreta.", 401);
+      await clearAttempts(tries);
       const token = await createSession({ role: "trainer" });
       return json({ token, role: "trainer", name: t.name });
+    }
+
+    // esqueci a senha: troca usando o código de recuperação, que vale uma vez só
+    if (parts[0] === "recover" && method === "POST") {
+      const b = await readBody(req);
+      const t = (await st.get("config/trainer", { type: "json" })) as any;
+      if (!t) return err("App ainda não configurado.", 404);
+      if (typeof b.password !== "string" || b.password.length < MIN_PASSWORD) return err(PASSWORD_MSG);
+      const tries = attemptPrefix("recover", context);
+      if (!(await allowAttempt(tries, 5))) return err(LIMIT_MSG, 429);
+      if (!t.recovery || !checkPassword(normCode(b.code), t.recovery.salt, t.recovery.hash)) return err("Código de recuperação incorreto.", 401);
+      const recovery = newRecovery();
+      await st.setJSON("config/trainer", { ...t, ...hashPassword(b.password), recovery: recovery.stored, validFrom: Date.now() });
+      await clearAttempts(tries);
+      await clearAttempts(attemptPrefix("login", context));
+      const token = await createSession({ role: "trainer" });
+      return json({ token, role: "trainer", name: t.name, recoveryCode: recovery.code });
     }
 
     if (parts[0] === "student-login" && method === "POST") {
       const b = await readBody(req);
       const code = clampStr(b.code, 12).toUpperCase().replace(/[^A-Z0-9]/g, "");
-      await new Promise((r) => setTimeout(r, 300));
+      // limite mais folgado: vários alunos podem usar o mesmo Wi-Fi da academia
+      const tries = attemptPrefix("student", context);
+      if (!(await allowAttempt(tries, 20))) return err(LIMIT_MSG, 429);
       if (code.length !== 6) return err("Código inválido.", 401);
       const sid = (await st.get(`codes/${code}`)) as string | null;
       if (!sid) return err("Código não encontrado. Confira com seu personal.", 401);
       const s = (await st.get(`students/${sid}`, { type: "json" })) as any;
       if (!s) return err("Aluno não encontrado.", 401);
+      await clearAttempts(tries);
       const token = await createSession({ role: "student", studentId: sid });
       return json({ token, role: "student", student: publicStudent(s) });
     }
@@ -188,6 +254,26 @@ export default async (req: Request, context: Context) => {
       const s = (await st.get(`students/${session.studentId}`, { type: "json" })) as any;
       if (!s) return err("Aluno removido.", 401);
       return json({ role: "student", student: publicStudent(s) });
+    }
+
+    // segurança do personal: trocar a senha ou gerar outro código de recuperação (sempre com a senha atual)
+    if (parts[0] === "security" && method === "POST" && isTrainer) {
+      const b = await readBody(req);
+      const t = (await st.get("config/trainer", { type: "json" })) as any;
+      const change = parts[1] === "password";
+      if (!change && parts[1] !== "recovery") return err("Rota não encontrada.", 404);
+      if (change && (typeof b.password !== "string" || b.password.length < MIN_PASSWORD)) return err(PASSWORD_MSG);
+      const tries = attemptPrefix("security", context);
+      if (!(await allowAttempt(tries, 5))) return err(LIMIT_MSG, 429);
+      if (typeof b.current !== "string" || !checkPassword(b.current, t.salt, t.hash)) return err("A senha atual está incorreta.", 403);
+      await clearAttempts(tries);
+      if (change) {
+        await st.setJSON("config/trainer", { ...t, ...hashPassword(b.password), validFrom: Date.now() });
+        return json({ token: await createSession({ role: "trainer" }), role: "trainer" });
+      }
+      const recovery = newRecovery();
+      await st.setJSON("config/trainer", { ...t, recovery: recovery.stored });
+      return json({ recoveryCode: recovery.code });
     }
 
     // vídeos próprios do personal por exercício da biblioteca
@@ -461,6 +547,7 @@ export default async (req: Request, context: Context) => {
           code = newCode();
         }
         s.code = code;
+        s.validFrom = Date.now(); // quem entrou com o código antigo sai do app
         await st.setJSON(`students/${sid}`, s);
         return json(publicStudent(s));
       }

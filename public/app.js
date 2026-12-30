@@ -64,6 +64,7 @@ const ICON = {
   share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 8l5-5 5 5M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/></svg>',
   play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
   pause: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>',
+  lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>',
   book: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5zM4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5"/></svg>',
   stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
 };
@@ -75,7 +76,10 @@ const session = {
   get token() { return LS.get("rs_token"); },
   get role() { return LS.get("rs_role"); },
   set(token, role) { LS.set("rs_token", token); LS.set("rs_role", role); },
-  clear() { ["rs_token", "rs_role", "rs_data", "rs_logs", "rs_runs", "rs_faq", "rs_questions", "rs_assess", "rs_reacts"].forEach(LS.del); },
+  clear() { ["rs_token", "rs_role", "rs_data", "rs_logs", "rs_runs", "rs_faq", "rs_questions", "rs_assess", "rs_reacts"].forEach(LS.del);
+    // limpa também a memória, para o próximo a entrar neste celular não ver dados do anterior
+    Object.assign(state, { me: null, data: null, logs: [], runs: [], questions: [], assess: [], reacts: [], trainer: { students: null, cache: {} } });
+  },
 };
 
 class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
@@ -107,19 +111,27 @@ async function api(path, { method = "GET", body, query } = {}) {
 }
 
 /* ----- fila offline: treinos e corridas salvos sem internet ----- */
+// Cada item guarda de qual aluno é, e só sai da fila depois que o servidor confirma.
 const outbox = {
+  busy: false,
   list() { return LS.get("rs_outbox", []); },
-  add(item) { const l = this.list(); l.push(item); LS.set("rs_outbox", l); },
+  add(item) { const l = this.list(); l.push({ ...item, k: uid(), sid: state.data?.student?.id }); LS.set("rs_outbox", l); },
+  mine() { const sid = state.data?.student?.id; return sid ? this.list().filter((x) => !x.sid || x.sid === sid) : []; },
+  remove(it) { LS.set("rs_outbox", this.list().filter((x) => (it.k ? x.k !== it.k : JSON.stringify(x) !== JSON.stringify(it)))); },
   async flush() {
-    const l = this.list();
-    if (!l.length || !navigator.onLine) return;
-    const rest = [];
-    for (const it of l) {
-      try { await api(it.path, { method: "POST", body: it.body }); }
-      catch (e) { if (e.status === 0 || e.status >= 500) rest.push(it); }
-    }
-    LS.set("rs_outbox", rest);
-    if (rest.length < l.length) {
+    if (this.busy || session.role !== "student" || !navigator.onLine) return;
+    this.busy = true;
+    let sent = 0;
+    try {
+      for (const it of this.mine()) {
+        try { await api(it.path, { method: "POST", body: it.body }); this.remove(it); sent++; }
+        catch (e) {
+          if ([400, 404, 413, 422].includes(e.status)) this.remove(it); // o servidor recusou o registro
+          else break; // sem internet, sessão encerrada ou erro do servidor: tenta de novo depois
+        }
+      }
+    } finally { this.busy = false; }
+    if (sent) {
       toast("Registros salvos offline foram enviados ✔");
       if (session.role === "student") refreshStudentData(true);
     }
@@ -215,7 +227,7 @@ function renderAuth(mode) {
       <p class="sub">Primeiro acesso: crie sua senha do painel.</p>
       <form class="stack" id="f">
         <label class="field"><span>Seu nome</span><input class="input" name="name" value="Ricardo Silveira" required></label>
-        <label class="field"><span>Crie uma senha (mín. 6 caracteres)</span><input class="input" type="password" name="password" minlength="6" required autocomplete="new-password"></label>
+        <label class="field"><span>Crie uma senha (mín. 8 caracteres)</span><input class="input" type="password" name="password" minlength="8" required autocomplete="new-password"></label>
         <button class="btn primary block xl">Criar painel</button>
       </form>
     </div>`;
@@ -226,7 +238,8 @@ function renderAuth(mode) {
         const r = await api("setup", { method: "POST", body: { name: fd.get("name"), password: fd.get("password") } });
         session.set(r.token, "trainer");
         location.hash = "#/alunos";
-        boot();
+        await boot();
+        recoveryCodeModal(r.recoveryCode);
       } catch (err) { toast(err.message, true); }
     };
     return;
@@ -240,8 +253,10 @@ function renderAuth(mode) {
         <label class="field"><span>Senha</span><input class="input" type="password" name="password" required autocomplete="current-password"></label>
         <button class="btn primary block xl">Entrar</button>
       </form>
+      <button class="switch-link" id="forgot">Esqueci minha senha</button>
       <button class="switch-link" id="sw">Sou aluno</button>
     </div>`;
+    $("#forgot").onclick = recoverModal;
     $("#sw").onclick = () => { LS.set("rs_auth_mode", "student"); renderAuth("student"); };
     $("#f").onsubmit = async (e) => {
       e.preventDefault();
@@ -278,6 +293,69 @@ function renderAuth(mode) {
       boot();
     } catch (err) { toast(err.message, true); btn.disabled = false; }
   };
+}
+
+/* ----- senha do personal e código de recuperação ----- */
+function recoverModal() {
+  openModal(`<h2>Recuperar acesso</h2><p class="muted">Use o código de recuperação que você guardou e crie outra senha.</p>
+    <form class="stack" id="rf">
+      <label class="field"><span>Código de recuperação</span><input class="input" name="code" placeholder="XXXX-XXXX-XXXX-XXXX" autocapitalize="characters" autocomplete="off" required></label>
+      <label class="field"><span>Senha nova (mín. 8 caracteres)</span><input class="input" type="password" name="password" minlength="8" required autocomplete="new-password"></label>
+      <button class="btn primary block xl">Trocar senha e entrar</button>
+      <button type="button" class="btn ghost block" id="cancel">Cancelar</button></form>`, {
+    onMount(m) {
+      $("#cancel", m).onclick = closeModal;
+      $("#rf", m).onsubmit = async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target), btn = $("button", e.target); btn.disabled = true;
+        try {
+          const r = await api("recover", { method: "POST", body: { code: fd.get("code"), password: fd.get("password") } });
+          session.set(r.token, "trainer");
+          location.hash = "#/alunos";
+          await boot();
+          recoveryCodeModal(r.recoveryCode);
+        } catch (err) { toast(err.message, true); btn.disabled = false; }
+      };
+    },
+  });
+}
+
+function recoveryCodeModal(code) {
+  openModal(`<h2>Guarde este código</h2><p class="muted">Se você esquecer a senha, é com ele que você volta a entrar. Ele só aparece agora e vale uma vez.</p>
+    <div class="code-box" style="font-size:1.15rem;letter-spacing:1px;white-space:nowrap">${esc(code)}</div>
+    <button class="btn block" id="copy" style="margin-top:16px">Copiar código</button>
+    <button class="btn primary block xl" id="ok" style="margin-top:8px">Já guardei</button>`, {
+    dismissable: false,
+    onMount(m) {
+      $("#ok", m).onclick = closeModal;
+      $("#copy", m).onclick = async () => { try { await navigator.clipboard.writeText(code); toast("Código copiado ✔"); } catch { toast("Não foi possível copiar. Anote o código.", true); } };
+    },
+  });
+}
+
+function securityModal() {
+  openModal(`<div class="row between"><h2 style="margin:0">Senha e segurança</h2><button class="icon-btn" id="x" aria-label="Fechar">✕</button></div>
+    <form class="stack" id="pf" style="margin-top:14px"><h3>Trocar senha</h3>
+      <label class="field"><span>Senha atual</span><input class="input" type="password" name="current" required autocomplete="current-password"></label>
+      <label class="field"><span>Senha nova (mín. 8 caracteres)</span><input class="input" type="password" name="password" minlength="8" required autocomplete="new-password"></label>
+      <button class="btn primary block">Salvar senha nova</button>
+      <p class="muted small" style="margin:0">Os outros aparelhos com o painel aberto vão precisar entrar de novo.</p></form>
+    <form class="stack" id="cf" style="margin-top:22px"><h3>Código de recuperação</h3>
+      <p class="muted small" style="margin:0">Serve para entrar se você esquecer a senha. Gerar outro cancela o anterior.</p>
+      <label class="field"><span>Senha atual</span><input class="input" type="password" name="current" required autocomplete="current-password"></label>
+      <button class="btn block">Gerar código</button></form>`, {
+    onMount(m) {
+      $("#x", m).onclick = closeModal;
+      const send = (form, path, done) => (form.onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = $("button", form); btn.disabled = true;
+        try { done(await api(path, { method: "POST", body: Object.fromEntries(new FormData(form)) })); }
+        catch (err) { toast(err.message, true); btn.disabled = false; }
+      });
+      send($("#pf", m), "security/password", (r) => { session.set(r.token, "trainer"); closeModal(); toast("Senha trocada ✔"); });
+      send($("#cf", m), "security/recovery", (r) => recoveryCodeModal(r.recoveryCode));
+    },
+  });
 }
 
 async function logout() {
@@ -340,7 +418,7 @@ async function refreshStudentData(silent = false) {
   render();
 }
 
-function pendingOf(kind) { return outbox.list().filter((x) => x.path === `my/${kind}`).map((x) => ({ ...x.body, _pending: true })); }
+function pendingOf(kind) { return outbox.mine().filter((x) => x.path === `my/${kind}`).map((x) => ({ ...x.body, _pending: true })); }
 function allLogs() { return [...pendingOf("logs"), ...(state.logs || [])].sort((a, b) => b.date - a.date); }
 function allRuns() { return [...pendingOf("runs"), ...(state.runs || [])].sort((a, b) => b.date - a.date); }
 
@@ -1194,8 +1272,9 @@ async function renderStudentsList() {
       <button class="btn primary block xl" id="new">${ICON.plus} Novo aluno</button>
       <input class="input" id="search" placeholder="Buscar aluno…" style="margin-top:14px">
       <div class="list" id="slist" style="margin-top:12px">${list.length ? list.map((s) => `<div class="card tight click" data-s="${esc(s.id)}" data-name="${esc(s.name.toLowerCase())}"><div class="row"><div class="avatar">${esc(initials(s.name))}</div><div class="grow"><h3>${esc(s.name)}</h3><p class="muted small" style="margin:2px 0 0">${esc(s.phone || "Sem celular")} · código <b style="color:var(--orange2)">${esc(s.code)}</b></p></div></div></div>`).join("") : `<div class="card empty">${ICON.users}<p>Nenhum aluno ainda. Cadastre o primeiro!</p></div>`}</div>`;
-    app().innerHTML = shell({ title: "Meus alunos", subtitle: list ? `${list.length} aluno(s)` : "", actions: `<button class="icon-btn" data-logout aria-label="Sair">${ICON.logout}</button>`, body, tabs: TRAINER_TABS, active: "alunos" });
+    app().innerHTML = shell({ title: "Meus alunos", subtitle: list ? `${list.length} aluno(s)` : "", actions: `<button class="icon-btn" data-security aria-label="Senha e segurança">${ICON.lock}</button><button class="icon-btn" data-logout aria-label="Sair">${ICON.logout}</button>`, body, tabs: TRAINER_TABS, active: "alunos" });
     bindShell();
+    $("[data-security]").onclick = securityModal;
     if (!list) return;
     $("#new").onclick = newStudentModal;
     $("#search").oninput = (e) => { const q = e.target.value.toLowerCase(); $$("#slist [data-s]").forEach((c) => c.classList.toggle("hidden", !c.dataset.name.includes(q))); };
@@ -1255,7 +1334,7 @@ async function loadStudentBundle(sid, force = false) {
   if (!c[sid] || force) {
     const q = { studentId: sid };
     const [data, logs, runs] = await Promise.all([api("my/data", { query: q }), api("my/logs", { query: q }), api("my/runs", { query: q })]);
-    c[sid] = { ...data, logs, runs };
+    c[sid] = { ...data, logs, runs, at: Date.now() };
   }
   return c[sid];
 }
@@ -1268,8 +1347,13 @@ async function renderTrainerStudent(sid, tab) {
   bindShell("alunos");
   $$("[data-st]").forEach((x) => (x.onclick = () => go(`aluno/${sid}/${x.dataset.st}`)));
   let bundle;
-  try { bundle = await loadStudentBundle(sid, !b); } catch (e) { toast(e.message, true); if (e.status === 404) go("alunos"); return; }
-  if (route()[1] !== sid) return;
+  // guarda por 10 s só para trocar de aba rápido; depois busca de novo, para o treino recém-feito aparecer
+  try { bundle = await loadStudentBundle(sid, !b || Date.now() - b.at > 10000); }
+  catch (e) {
+    if (!b || e.status !== 0) { toast(e.message, true); if (e.status === 404) go("alunos"); return; }
+    toast("Sem internet: mostrando os últimos dados.", true); bundle = b;
+  }
+  if (route()[1] !== sid || (route()[2] || "treinos") !== tab) return;
   if (!b) { app().innerHTML = header(bundle.student.name, `Código ${bundle.student.code}`); bindShell("alunos"); $$("[data-st]").forEach((x) => (x.onclick = () => go(`aluno/${sid}/${x.dataset.st}`))); }
   const box = $("#tabc");
   if (tab === "treinos") return trainerWorkoutsTab(box, sid, bundle);
@@ -1441,7 +1525,7 @@ function trainerDataTab(box, sid, bundle) {
     <button class="btn danger block" id="del" style="margin-top:16px">${ICON.trash} Excluir aluno</button>`;
   $("#share").onclick = () => codeModal(s);
   $("#regen").onclick = async () => {
-    if (!(await confirmDialog("Gerar novo código?", "O código antigo deixa de funcionar para novos acessos.", "Gerar"))) return;
+    if (!(await confirmDialog("Gerar novo código?", "O código antigo para de funcionar e o aluno sai do app em todos os aparelhos. Ele entra de novo com o código novo.", "Gerar"))) return;
     try { bundle.student = await api(`students/${sid}/code`, { method: "POST" }); state.trainer.students = null; codeModal(bundle.student); trainerDataTab(box, sid, bundle); } catch (e) { toast(e.message, true); }
   };
   $("#f").onsubmit = async (e) => {
@@ -1468,7 +1552,7 @@ async function renderFeed() {
       <p class="muted small" style="margin:2px 0 0">${fmtDateLong(it.date)} · ${fmtTime(it.date)}</p>
       ${it.feeling || it.comment ? `<p style="margin:6px 0 0">${esc(it.feeling || "")}${it.comment ? ` — <span class="muted">“${esc(it.comment)}”</span>` : ""}</p>` : ""}
     </div></div></div>`).join("")}</div>` : `<div class="card empty">${ICON.bell}<p>Quando seus alunos finalizarem treinos e corridas, os feedbacks aparecem aqui.</p></div>`;
-    $$("[data-sid]").forEach((c) => (c.onclick = () => go(`aluno/${c.dataset.sid}/historico`)));
+    $$("[data-sid]").forEach((c) => (c.onclick = () => { delete state.trainer.cache[c.dataset.sid]; go(`aluno/${c.dataset.sid}/historico`); }));
   } catch (e) { toast(e.message, true); }
 }
 
